@@ -5,22 +5,24 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import hathorLib from '@hathor/wallet-lib';
 import { find } from 'lodash';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useIsMobile } from '../hooks';
 import AddressSummary from './AddressSummary';
 import AddressHistory from './AddressHistory';
+import AddressConfidentialBanner from './AddressConfidentialBanner';
 import Loading from './Loading';
 import ErrorMessageWithIcon from './error/ErrorMessageWithIcon';
 import PaginationURL from '../utils/pagination';
 import WebSocketHandler from '../WebSocketHandler';
-import { TOKEN_COUNT, TX_COUNT } from '../constants';
+import { CONFIDENTIAL_TOKENS_KEY, TOKEN_COUNT, TX_COUNT } from '../constants';
 import metadataApi from '../api/metadataApi';
 import addressApi from '../api/addressApi';
 import txApi from '../api/txApi';
 import helpers from '../utils/helpers';
+import { shieldedInputParentIds } from '../utils/shieldedOutputs';
 
 /**
  * Check if the searched address is on the inputs or outputs of the new tx
@@ -35,7 +37,7 @@ import helpers from '../utils/helpers';
  * @return {boolean} True if should update the list, false otherwise
  */
 function shouldUpdate(tx, checkToken, queryToken, updateAddress) {
-  const arr = [...tx.outputs, ...tx.inputs];
+  const arr = [...tx.outputs, ...(tx.shielded_outputs || []), ...tx.inputs];
 
   for (const element of arr) {
     if (element?.decoded?.address === updateAddress) {
@@ -54,19 +56,59 @@ function shouldUpdate(tx, checkToken, queryToken, updateAddress) {
   return false;
 }
 
+/**
+ * Fetch full-node transactions for the history cache.
+ *
+ * @param {string[]} txIds Transactions to fetch
+ *
+ * @return {Promise<Object>} Transactions indexed by id. A failed fetch is null,
+ *   so the history stops waiting for it; it's fetched again on the next page load.
+ */
+async function fetchTransactions(txIds) {
+  const results = await Promise.allSettled(txIds.map(txId => txApi.getTransaction(txId)));
+  const fetched = {};
+  results.forEach((result, i) => {
+    if (result.status === 'fulfilled') {
+      fetched[txIds[i]] = { ...result.value.tx, meta: result.value.meta };
+    } else {
+      console.error(`Error fetching transaction ${txIds[i]}`, result.reason);
+      fetched[txIds[i]] = null;
+    }
+  });
+  return fetched;
+}
+
+// Cursor of the history's first page
+const FIRST_PAGE_SEARCH_AFTER = [
+  {
+    page: 0,
+    searchAfter: {
+      lastTx: null,
+      lastTs: null,
+    },
+  },
+];
+
 function AddressDetailExplorer() {
   const pagination = useRef(
     new PaginationURL({
       token: { required: true },
+      // Selects the confidential history instead of a token. Required so it
+      // survives the initial clear, like `token`.
+      confidential: { required: true },
     })
   );
 
-  const { address } = useParams();
+  // A shielded address in the URL is shown as is, and its data is queried
+  // under its spend address. `address` is the address to query.
+  const { address: routeAddress } = useParams();
+  const resolvedAddress = useMemo(() => helpers.resolveAddress(routeAddress), [routeAddress]);
+  const address = resolvedAddress?.queryAddress ?? routeAddress;
   const navigate = useNavigate();
   const isMobile = useIsMobile();
 
   /*
-   * selectedToken {String} UID of the selected token when address has many
+   * selectedToken {String} UID of the selected token when address has many, or CONFIDENTIAL_TOKENS_KEY for the confidential history
    * balance {Object} Object with balance of the selected token on this address
    * transactions {Array} List of transactions history to show
    * queryParams {Object} Object with URL parameters data
@@ -76,6 +118,8 @@ function AddressDetailExplorer() {
    * errorMessage {String} message to be shown in case of an error
    * warningRefreshPage {boolean} If should show a warning to refresh the page to see newest data for the address
    * warnMissingTokens {number} If there are tokens that could not be fetched, this should be the total number of tokens.
+   * hasConfidentialActivity {boolean} If the address has any shielded output or input
+   * hasHiddenTokenActivity {boolean} If the address has a FullShielded output or input, listed in the confidential history
    * selectedTokenMetadata {Object} Metadata of the selected token
    * metadataLoaded {boolean} When the selected token metadata was loaded
    * addressTokens {Object} Object with all tokens that have passed on this address, indexed by token UID, i.e. {"00": {"name": "Hathor", "symbol": "HTR", "token_id": "00"}, ...}
@@ -96,21 +140,25 @@ function AddressDetailExplorer() {
   const [errorMessage, setErrorMessage] = useState('');
   const [warningRefreshPage, setWarningRefreshPage] = useState(false);
   const [warnMissingTokens, setWarnMissingTokens] = useState(0);
+  const [hasConfidentialActivity, setHasConfidentialActivity] = useState(false);
+  const [hasHiddenTokenActivity, setHasHiddenTokenActivity] = useState(false);
   const [selectedTokenMetadata, setSelectedTokenMetadata] = useState(null);
   const [metadataLoaded, setMetadataLoaded] = useState(false);
   const [addressTokens, setAddressTokens] = useState({});
   const [txCache, setTxCache] = useState({});
   const [showReloadDataButton, setShowReloadDataButton] = useState(false);
   const [showReloadTokenButton, setShowReloadTokenButton] = useState(false);
-  const [pageSearchAfter, setPageSearchAfter] = useState([
-    {
-      page: 0,
-      searchAfter: {
-        lastTx: null,
-        lastTs: null,
-      },
-    },
-  ]);
+  const [pageSearchAfter, setPageSearchAfter] = useState(FIRST_PAGE_SEARCH_AFTER);
+
+  // Every load of the screen's data (tokens, a token's summary and history, a
+  // history page) gets a new id. A response is only applied while its load is
+  // the latest, so a slow response can't overwrite a newer selection or page.
+  const latestLoad = useRef(0);
+  const startLoad = useCallback(() => {
+    latestLoad.current += 1;
+    const load = latestLoad.current;
+    return () => load === latestLoad.current;
+  }, []);
 
   /**
    * Called when 'network' ws message arrives
@@ -140,9 +188,7 @@ function AddressDetailExplorer() {
     pagination.current.clearOptionalQueryParams();
 
     // Validate the new address before executing any queries
-    const network = hathorLib.config.getNetwork();
-    const addressObj = new hathorLib.Address(address, { network });
-    if (!addressObj.isValid()) {
+    if (!resolvedAddress) {
       setErrorMessage('Invalid address.');
       // No listener was registered, so no unmount function is necessary
       return undefined;
@@ -157,25 +203,27 @@ function AddressDetailExplorer() {
     return () => {
       WebSocketHandler.removeListener('network', handleWebsocket);
     };
-  }, [handleWebsocket, address]);
+  }, [handleWebsocket, resolvedAddress]);
 
   /**
    * Update transactions data state after requesting data from the server
    *
    * @param addressToFetch
    * @param tokenToFetch
-   * @param [lastTx]
-   * @param [lastTs]
+   * @param lastTx Last tx of the previous page, null for the first page
+   * @param lastTs Last timestamp of the previous page, null for the first page
+   * @param {function(): boolean} isCurrent Whether the load is still the latest, from `startLoad`
    */
   const getHistoryData = useCallback(
-    async (addressToFetch, tokenToFetch, lastTx, lastTs) => {
-      const response = await addressApi.getHistory(
-        addressToFetch,
-        tokenToFetch,
-        TX_COUNT,
-        lastTx,
-        lastTs
-      );
+    async (addressToFetch, tokenToFetch, lastTx, lastTs, isCurrent) => {
+      const response =
+        tokenToFetch === CONFIDENTIAL_TOKENS_KEY
+          ? await addressApi.getConfidentialHistory(addressToFetch, TX_COUNT, lastTx, lastTs)
+          : await addressApi.getHistory(addressToFetch, tokenToFetch, TX_COUNT, lastTx, lastTs);
+
+      if (!isCurrent()) {
+        return undefined;
+      }
 
       if (!response) {
         // An error happened with the API call
@@ -187,29 +235,23 @@ function AddressDetailExplorer() {
       setTransactions(responseHistory);
       setHasAfter(has_next);
 
-      // Fetching the data from each of the transactions in the received history and storing in cache
-      const txPromises = [];
-      for (const tx of responseHistory) {
-        if (!txCache[tx.tx_id]) {
-          /**
-           * The explorer-service address api does not retrieve all metadata of the transactions
-           * So there are some information that are not retrieved, e.g. whether the transaction only has authorities
-           * We fetch the transaction with all it's metadata to make this assertions.
-           */
-          txPromises.push(txApi.getTransaction(tx.tx_id));
-        }
-      }
+      /**
+       * The explorer-service address api does not retrieve all metadata of the transactions
+       * So there are some information that are not retrieved, e.g. whether the transaction only has authorities
+       * We fetch the transaction with all it's metadata to make this assertions.
+       */
+      const missingTxIds = responseHistory.map(tx => tx.tx_id).filter(txId => !txCache[txId]);
+      fetchTransactions(missingTxIds)
+        .then(fetched => {
+          setTxCache(oldCache => ({ ...oldCache, ...fetched }));
 
-      Promise.all(txPromises).then(txResults => {
-        setTxCache(oldCache => {
-          const newCache = { ...oldCache };
-          for (const txData of txResults) {
-            const tx = { ...txData.tx, meta: txData.meta };
-            newCache[tx.hash] = tx;
-          }
-          return newCache;
-        });
-      });
+          // An AmountShielded input's token_data indexes its parent's token list
+          const parentIds = Object.values(fetched)
+            .flatMap(tx => shieldedInputParentIds(tx, addressToFetch))
+            .filter(txId => !txCache[txId] && !fetched[txId]);
+          return fetchTransactions([...new Set(parentIds)]);
+        })
+        .then(parents => setTxCache(oldCache => ({ ...oldCache, ...parents })));
       setLoadingHistory(false);
 
       return undefined;
@@ -222,8 +264,11 @@ function AddressDetailExplorer() {
    * Will discard any errors and always set the metadataLoaded to true, even without any data.
    * @type {(function(*): Promise<void>)|*}
    */
-  const getSelectedTokenMetadata = useCallback(async tokenToFetch => {
-    if (tokenToFetch === hathorLib.constants.NATIVE_TOKEN_UID) {
+  const getSelectedTokenMetadata = useCallback(async (tokenToFetch, isCurrent) => {
+    if (
+      tokenToFetch === hathorLib.constants.NATIVE_TOKEN_UID ||
+      tokenToFetch === CONFIDENTIAL_TOKENS_KEY
+    ) {
       console.warn(`getSelectedTokenMetadata setting metadata loaded`);
       setMetadataLoaded(true);
       return;
@@ -235,6 +280,9 @@ function AddressDetailExplorer() {
     }
 
     const dagData = await metadataApi.getDagMetadata(tokenToFetch);
+    if (!isCurrent()) {
+      return;
+    }
     if (dagData) {
       setSelectedTokenMetadata(dagData);
     }
@@ -242,12 +290,24 @@ function AddressDetailExplorer() {
   }, []);
 
   const reloadTokenSummaryAndHistory = useCallback(
-    async (addressToReload, tokenToReload) => {
+    async (addressToReload, tokenToReload, isCurrent) => {
       setLoadingSummary(true);
       setLoadingHistory(true);
+      // The history starts over at its first page
+      setPage(0);
+      setHasBefore(false);
+      setPageSearchAfter(FIRST_PAGE_SEARCH_AFTER);
+      setLoadingPagination(false);
 
       try {
-        const balanceData = await addressApi.getBalance(addressToReload, tokenToReload);
+        // The confidential history has no balance
+        const balanceData =
+          tokenToReload === CONFIDENTIAL_TOKENS_KEY
+            ? {}
+            : await addressApi.getBalance(addressToReload, tokenToReload);
+        if (!isCurrent()) {
+          return undefined;
+        }
         if (!balanceData) {
           // An error happened with the API call
           setShowReloadTokenButton(true);
@@ -255,12 +315,16 @@ function AddressDetailExplorer() {
         }
         setBalance(balanceData);
 
-        await getHistoryData(addressToReload, tokenToReload);
-        await getSelectedTokenMetadata(tokenToReload);
+        await getHistoryData(addressToReload, tokenToReload, null, null, isCurrent);
+        await getSelectedTokenMetadata(tokenToReload, isCurrent);
       } catch (error) {
-        setErrorMessage(error);
+        if (isCurrent()) {
+          setErrorMessage(error);
+        }
       }
-      setLoadingSummary(false);
+      if (isCurrent()) {
+        setLoadingSummary(false);
+      }
       return undefined;
     },
     [getHistoryData, getSelectedTokenMetadata]
@@ -269,10 +333,14 @@ function AddressDetailExplorer() {
   // Reloads Tokens for the address. Then, update the balance/summary and history
   const reloadTokensForAddress = useCallback(
     async (urlAddress, urlSelectedToken) => {
+      const isCurrent = startLoad();
       setLoadingTokens(true);
 
       try {
         const tokensResponse = await addressApi.getTokens(urlAddress, TOKEN_COUNT);
+        if (!isCurrent()) {
+          return undefined;
+        }
         if (!tokensResponse) {
           // An error happened with the API call
           setShowReloadDataButton(true);
@@ -283,6 +351,9 @@ function AddressDetailExplorer() {
 
         const tokens = tokensResponse.tokens || {};
         const total = tokensResponse.total || 0;
+        const hasHiddenTokens = Boolean(tokensResponse.has_hidden_token_activity);
+        setHasConfidentialActivity(Boolean(tokensResponse.has_confidential_activity));
+        setHasHiddenTokenActivity(hasHiddenTokens);
 
         if (total > Object.keys(tokens).length) {
           // There were unfetched tokens
@@ -292,7 +363,11 @@ function AddressDetailExplorer() {
           setWarnMissingTokens(0);
         }
 
-        if (urlSelectedToken && tokens[urlSelectedToken]) {
+        if (
+          urlSelectedToken &&
+          (tokens[urlSelectedToken] ||
+            (urlSelectedToken === CONFIDENTIAL_TOKENS_KEY && hasHiddenTokens))
+        ) {
           // use has a selected token, we will keep the selected token
           newSelectedToken = urlSelectedToken;
         } else {
@@ -303,6 +378,10 @@ function AddressDetailExplorer() {
           } else {
             // Otherwise we get the first element, if there is one
             const keys = Object.keys(tokens);
+            if (keys.length === 0 && hasHiddenTokens) {
+              // Only the confidential history to show
+              keys.push(CONFIDENTIAL_TOKENS_KEY);
+            }
             if (keys.length === 0) {
               // In case the length is 0, we have no transactions for this address
               setLoadingTokens(false);
@@ -319,21 +398,24 @@ function AddressDetailExplorer() {
         setSelectedToken(newSelectedToken);
 
         // Once all the tokens for this address are loaded, load the balance and history for the current token
-        await reloadTokenSummaryAndHistory(urlAddress, newSelectedToken);
+        await reloadTokenSummaryAndHistory(urlAddress, newSelectedToken, isCurrent);
       } catch (error) {
-        setLoadingTokens(false);
-        setErrorMessage(error.message || error.toString());
+        if (isCurrent()) {
+          setLoadingTokens(false);
+          setErrorMessage(error.message || error.toString());
+        }
       }
 
       return undefined;
     },
-    [reloadTokenSummaryAndHistory]
+    [reloadTokenSummaryAndHistory, startLoad]
   );
 
   // Loads all data on screen once the initial validation is done and a loading flag is triggered
   useEffect(() => {
-    // This effect only runs once it's triggered by the "loadingTokens" flag
-    if (!loadingTokens) {
+    // This effect only runs once it's triggered by the "loadingTokens" flag,
+    // and never for an invalid address: it would clear the "Invalid address." error
+    if (!loadingTokens || !resolvedAddress) {
       return;
     }
 
@@ -342,10 +424,13 @@ function AddressDetailExplorer() {
     setTransactions([]);
     setBalance({});
     setErrorMessage('');
+    setHasConfidentialActivity(false);
+    setHasHiddenTokenActivity(false);
 
-    // User may already have a token selected on the URL
+    // User may already have a token or the confidential history selected on the URL
     const refQueryParams = pagination.current.obtainQueryParams();
-    const newSelectedToken = refQueryParams.token;
+    const newSelectedToken =
+      refQueryParams.confidential === 'true' ? CONFIDENTIAL_TOKENS_KEY : refQueryParams.token;
     if (newSelectedToken !== null) {
       setSelectedToken(newSelectedToken);
     }
@@ -358,7 +443,7 @@ function AddressDetailExplorer() {
     reloadTokensForAddress(address, newSelectedToken).catch(e =>
       console.error('Error reloading tokens for address on address change', e)
     );
-  }, [loadingTokens, address, reloadTokensForAddress]);
+  }, [loadingTokens, address, resolvedAddress, reloadTokensForAddress]);
 
   /**
    * Callback to be executed when user changes token on select input
@@ -373,7 +458,7 @@ function AddressDetailExplorer() {
     setTransactions([]);
 
     updateTokenURL(tokenUid);
-    await reloadTokenSummaryAndHistory(address, tokenUid);
+    await reloadTokenSummaryAndHistory(address, tokenUid, startLoad());
     return undefined;
   };
 
@@ -383,7 +468,10 @@ function AddressDetailExplorer() {
    * @param {String} token New selected token uid
    */
   const updateTokenURL = token => {
-    const newURL = pagination.current.setURLParameters({ token });
+    const newURL =
+      token === CONFIDENTIAL_TOKENS_KEY
+        ? pagination.current.setURLParameters({ confidential: 'true' }, ['token'])
+        : pagination.current.setURLParameters({ token }, ['confidential']);
     navigate(newURL);
   };
 
@@ -405,7 +493,7 @@ function AddressDetailExplorer() {
     e.preventDefault();
     setShowReloadTokenButton(false);
 
-    reloadTokenSummaryAndHistory(address, selectedToken).catch(err =>
+    reloadTokenSummaryAndHistory(address, selectedToken, startLoad()).catch(err =>
       console.error('Error on handleRefreshTokenButton', err)
     );
   };
@@ -436,6 +524,7 @@ function AddressDetailExplorer() {
   };
 
   const onNextPageClicked = async () => {
+    const isCurrent = startLoad();
     setLoadingPagination(true);
 
     const { timestamp, tx_id } = transactions.at(transactions.length - 1);
@@ -459,7 +548,11 @@ function AddressDetailExplorer() {
       },
     ];
 
-    await getHistoryData(address, selectedToken, searchAfter.lastTx, searchAfter.lastTs);
+    await getHistoryData(address, selectedToken, searchAfter.lastTx, searchAfter.lastTs, isCurrent);
+    if (!isCurrent()) {
+      // A newer load owns the paging state
+      return;
+    }
 
     setPageSearchAfter(newPageSearchAfter);
     setHasBefore(true);
@@ -468,12 +561,17 @@ function AddressDetailExplorer() {
   };
 
   const onPreviousPageClicked = async () => {
+    const isCurrent = startLoad();
     setLoadingPagination(true);
 
     const nextPage = page - 1;
     const { searchAfter } = find(pageSearchAfter, { page: nextPage });
 
-    await getHistoryData(address, selectedToken, searchAfter.lastTx, searchAfter.lastTs);
+    await getHistoryData(address, selectedToken, searchAfter.lastTx, searchAfter.lastTs, isCurrent);
+    if (!isCurrent()) {
+      // A newer load owns the paging state
+      return;
+    }
 
     setHasBefore(nextPage > 0);
     setPage(nextPage);
@@ -543,9 +641,12 @@ function AddressDetailExplorer() {
       return (
         <div>
           <p className="text-danger mt-3">{errorMessage}</p>
-          <button className="btn btn-hathor m-3" onClick={reloadPage}>
-            Reload
-          </button>
+          {/* Reloading can't fix an invalid address */}
+          {resolvedAddress && (
+            <button className="btn btn-hathor m-3" onClick={reloadPage}>
+              Reload
+            </button>
+          )}
         </div>
       );
     }
@@ -565,37 +666,54 @@ function AddressDetailExplorer() {
       return <Loading />;
     }
 
+    // Without public tokens there is no public summary or history to show
+    const confidentialOnly = hasConfidentialActivity && Object.keys(addressTokens).length === 0;
+    // Without the confidential history either, the banner says so instead of an empty history
+    const showHistory = !confidentialOnly || hasHiddenTokenActivity;
+    const confidentialHistory = selectedToken === CONFIDENTIAL_TOKENS_KEY;
+
     return (
       <div>
         {renderWarningAlert()}
         {renderMissingTokensAlert()}
+        {hasConfidentialActivity && (
+          <AddressConfidentialBanner
+            confidentialOnly={confidentialOnly}
+            hasHiddenTokenActivity={hasHiddenTokenActivity}
+          />
+        )}
         <AddressSummary
-          address={address}
+          address={routeAddress}
+          spendAddress={resolvedAddress?.spendAddress}
           tokens={addressTokens}
           balance={balance}
           selectedToken={selectedToken}
           tokenSelectChanged={onTokenSelectChanged}
           isNFT={isNFT()}
           metadataLoaded={metadataLoaded}
+          hasConfidentialActivity={hasConfidentialActivity}
+          hasHiddenTokenActivity={hasHiddenTokenActivity}
         />
-        <AddressHistory
-          address={address}
-          onRowClicked={onRowClicked}
-          pagination={pagination.current}
-          selectedToken={selectedToken}
-          onNextPageClicked={onNextPageClicked}
-          onPreviousPageClicked={onPreviousPageClicked}
-          hasAfter={hasAfter}
-          hasBefore={hasBefore}
-          data={transactions}
-          numTransactions={balance.transactions}
-          txCache={txCache}
-          isNFT={isNFT()}
-          metadataLoaded={metadataLoaded}
-          calculatingPage={loadingPagination}
-          loading={loadingHistory}
-          isMobile={isMobile}
-        />
+        {showHistory && (
+          <AddressHistory
+            address={address}
+            onRowClicked={onRowClicked}
+            pagination={pagination.current}
+            selectedToken={confidentialHistory ? null : selectedToken}
+            onNextPageClicked={onNextPageClicked}
+            onPreviousPageClicked={onPreviousPageClicked}
+            hasAfter={hasAfter}
+            hasBefore={hasBefore}
+            data={transactions}
+            numTransactions={balance.transactions}
+            txCache={txCache}
+            isNFT={isNFT()}
+            metadataLoaded={metadataLoaded}
+            calculatingPage={loadingPagination}
+            loading={loadingHistory}
+            isMobile={isMobile}
+          />
+        )}
       </div>
     );
   };
